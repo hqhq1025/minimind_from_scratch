@@ -1,8 +1,8 @@
 from transformers import PretrainedConfig
 
 
-class MokioMindConfig(PretrainedConfig):
-    model_type = "mokiomind"
+class HaoqingConfig(PretrainedConfig):
+    model_type = "haoqingmind"
 
     def __init__(
         self,
@@ -74,6 +74,7 @@ class MokioMindConfig(PretrainedConfig):
         
 import torch
 import torch.nn as nn
+import math
         
 class RMSNorm(nn.Module):
     def __init__(self, dim:int, eps:float=1e-5):
@@ -88,3 +89,80 @@ class RMSNorm(nn.Module):
     
     def forward(self, x:torch.Tensor):
         return self.weight * x * self._norm(x)
+    
+def precompute_freqs_cis(
+    dim:int, 
+    end:int = int(32*1024), 
+    rope_base:float=1e6, 
+    rope_scaling:Optional[dict]=None):
+    
+    freqs = 1.0 / (rope_base ** torch.arange(0, dim, 2)[: dim // 2].float())
+    
+    if rope_scaling is not None:
+        orig_max, factor, beta_fast, beta_slow  = (
+            rope_scaling.get("original_max_position_embeddings", 2048),
+            rope_scaling.get("factor", 4),
+            rope_scaling.get("beta_fast", 4),
+            rope_scaling.get("beta_slow", 1),
+        )
+    
+        corr_dim = next((i for i in range(dim//2) if 2*math.pi / freqs[i] > orig_max), dim//2)
+
+        power = torch.arrange(0, dim//2, device = freqs.device).float()/(max(dim//2 - 1, 1))
+        
+        beta = beta_slow + (beta_fast - beta_slow)*power
+        
+        scale = torch.where(
+            torch.arange(0, dim//2, device = freqs.device).float() < corr_dim,
+            (beta*factor - beta + 1)/(beta*factor),
+            1.0/factor
+        )
+        
+        freqs = scale * freqs
+        
+    t = torch.arange(end, device = freqs.device)
+    freqs = torch.outer(t, freqs).float()
+    
+    freqs_cos = torch.cat([torch.cos(freqs), torch.cos(freqs)], dim=-1)
+    freqs_sin = torch.cat([torch.sin(freqs), torch.sin(freqs)], dim=-1)
+    
+    return freqs_cos, freqs_cos
+
+
+def apply_rotary_pos_emb(q,k,cos,sin, unsqueeze_dim=1):
+    def rotate_half(x):
+        return torch.cat([-x[...,x.shape[-1]//2:], x[..., : x,shape[-1]//2]]),
+    
+    q_embed = (q*cos.unsqueeze(unsqueeze_dim)) + (rotate_half(q)*sin.unsqueeze(unsqueeze_dim))
+    k_embed = (k*cos.unsqueeze(unsqueeze_dim)) + (rotate_half(k)*sin.unsqueeze(unsqueeze_dim))
+    return q_embed, k_embed
+    
+def repeat_kv(x:torch.Tensor, n_rep:int)->torch.Tensor:
+    batch_size, seq_len, num_kv_heads, head_dim = x.shape
+    
+    if n_rep == 1:
+        return x
+    else:
+        return (x[:,:,:,None,:]
+            .expand(batch_size, seq_len, num_kv_heads, n_rep, head_dim)
+            .reshape(batch_size, seq_len, num_kv_heads * n_rep, head_dim)
+        )
+        
+class Attention(nn.Module):
+    def __init__(self, args: HaoqingConfig):
+        super().__init__()
+        
+        self.num_kv_heads = getattr(args, "num_key_value_heads", args.num_attention_heads)
+        
+        assert (args.num_attention_heads % self.num_kv_heads == 0,
+        "num_attention_heads must be divisible by num_key_value_heads")
+        
+        self.n_local_heads = args.num_attention_heads
+        self.num_kv_heads = args.num_key_value_heads
+        self.n_rep = self.n_local_heads // self.num_kv_heads
+        self.head_dim = args.hidden_size // args.num_attention_heads
+        
+        
+        
+        
+        
